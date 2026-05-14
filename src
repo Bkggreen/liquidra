@@ -1,0 +1,947 @@
+"use client";
+
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { motion, AnimatePresence } from "framer-motion";
+import toast from "react-hot-toast";
+import Image from "next/image";
+
+// ─── TYPES ────────────────────────────────────────────────────────────────────
+interface Candle { open: number; close: number; high: number; low: number; time: number; volume: number }
+interface Position { id: number; symbol: string; side: "long"|"short"; leverage: number; size: number; entryPrice: number; currentPrice: number; collateral: number; pnl: number; liqPrice: number; isNearLiq: boolean }
+interface LeaderboardEntry { rank: number; address: string; pnl: number; winRate: number; volume: number; badge: string }
+interface Badge { id: string; name: string; desc: string; icon: string; rarity: "common"|"uncommon"|"rare"|"epic"|"legendary" }
+
+// ─── CONSTANTS ────────────────────────────────────────────────────────────────
+const MARKETS = [
+  { symbol: "ETH/USDC",  base: "ETH",  color: "#627EEA", icon: "Ξ",  defaultPrice: 3400 },
+  { symbol: "SOL/USDC",  base: "SOL",  color: "#9945FF", icon: "◎",  defaultPrice: 178  },
+  { symbol: "BTC/USDC",  base: "BTC",  color: "#F7931A", icon: "₿",  defaultPrice: 67800},
+  { symbol: "VIBESTR",   base: "VIB",  color: "#FFE048", icon: "V",  defaultPrice: 0.42 },
+  { symbol: "JTO/USDC",  base: "JTO",  color: "#17E7B4", icon: "J",  defaultPrice: 4.18 },
+  { symbol: "WIF/USDC",  base: "WIF",  color: "#FF6B35", icon: "W",  defaultPrice: 2.87 },
+];
+
+const BADGES: Badge[] = [
+  { id: "genesis",   name: "Genesis Trader",   desc: "First position opened",         icon: "🎯", rarity: "common"    },
+  { id: "whale",     name: "Leviathan",         desc: "$50K+ position size",           icon: "🐋", rarity: "legendary" },
+  { id: "ironclad",  name: "Ironclad",          desc: "Survived near-liquidation",     icon: "🛡️", rarity: "rare"      },
+  { id: "rocketman", name: "Ascendant",         desc: "5× profit on a single trade",   icon: "🚀", rarity: "epic"      },
+  { id: "streak",    name: "Infallible",        desc: "5 winning trades in a row",     icon: "⚡", rarity: "rare"      },
+  { id: "volume",    name: "Tidal Force",       desc: "$500K cumulative volume",       icon: "🌊", rarity: "epic"      },
+  { id: "diamond",   name: "Diamond Hands",     desc: "Held position > 10 min",       icon: "💎", rarity: "uncommon"  },
+  { id: "vibestr",   name: "Vibe Master",       desc: "Traded VIBESTR market",        icon: "✨", rarity: "rare"      },
+  { id: "contrarian",name: "Contrarian",        desc: "Profit while market dips 5%+", icon: "🔄", rarity: "rare"      },
+  { id: "gvc_og",    name: "GVC OG",            desc: "Connected a GVC wallet",        icon: "🤙", rarity: "legendary" },
+  { id: "precision", name: "Precision",         desc: "Closed within 0.1% of target", icon: "🎯", rarity: "uncommon"  },
+  { id: "centurion", name: "Centurion",         desc: "Opened 100 positions",          icon: "⚔️", rarity: "epic"      },
+];
+
+const LEADERBOARD: LeaderboardEntry[] = [
+  { rank:1, address:"vibes.eth",    pnl:284721, winRate:73.2, volume:4821000, badge:"🏆" },
+  { rank:2, address:"7xKD...3mPq",  pnl:198432, winRate:68.9, volume:3201000, badge:"🥈" },
+  { rank:3, address:"sol_whale.eth",pnl:142891, winRate:71.4, volume:2987000, badge:"🥉" },
+  { rank:4, address:"9aRF...8nWz",  pnl:98241,  winRate:64.1, volume:1842000, badge:""   },
+  { rank:5, address:"gvc_maxi.eth", pnl:76543,  winRate:61.8, volume:1234000, badge:""   },
+  { rank:6, address:"2wBM...9xEf",  pnl:54321,  winRate:59.2, volume:987000,  badge:""   },
+  { rank:7, address:"perp_king.eth",pnl:43218,  winRate:62.3, volume:876000,  badge:""   },
+  { rank:8, address:"8tVC...4hGp",  pnl:32109,  winRate:57.6, volume:654000,  badge:""   },
+];
+
+const RARITY_COLORS = { common:"#9CA3AF", uncommon:"#22C55E", rare:"#3B82F6", epic:"#A855F7", legendary:"#FFE048" };
+
+// ─── AUDIO ────────────────────────────────────────────────────────────────────
+const Audio = {
+  ctx: null as AudioContext|null,
+  muted: false,
+  init() { if (!this.ctx && typeof window !== "undefined") this.ctx = new (window.AudioContext || (window as any).webkitAudioContext)(); },
+  play(type: "buy"|"sell"|"close"|"badge"|"liq"|"tick") {
+    if (this.muted) return;
+    try {
+      this.init();
+      const ctx = this.ctx!;
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.connect(g); g.connect(ctx.destination);
+      const cfg: Record<string, any> = {
+        buy:   { f:[440,660],  d:0.15, wave:"sine",     v:0.12 },
+        sell:  { f:[380,260],  d:0.15, wave:"sine",     v:0.12 },
+        close: { f:[520,780],  d:0.2,  wave:"sine",     v:0.15 },
+        badge: { f:[523,784],  d:0.3,  wave:"sine",     v:0.18 },
+        liq:   { f:[200,100],  d:0.4,  wave:"sawtooth", v:0.25 },
+        tick:  { f:[880],      d:0.04, wave:"square",   v:0.04 },
+      };
+      const c = cfg[type];
+      o.type = c.wave; o.frequency.setValueAtTime(c.f[0], ctx.currentTime);
+      if (c.f[1]) o.frequency.linearRampToValueAtTime(c.f[1], ctx.currentTime + c.d);
+      g.gain.setValueAtTime(c.v, ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + c.d + 0.05);
+      o.start(); o.stop(ctx.currentTime + c.d + 0.1);
+    } catch {}
+  }
+};
+
+// ─── HELPERS ──────────────────────────────────────────────────────────────────
+function genCandles(base: number, count = 80): Candle[] {
+  let p = base; const now = Date.now(); const out: Candle[] = [];
+  for (let i = count; i >= 0; i--) {
+    const vol = p * (0.003 + Math.random() * 0.022);
+    const open = p; const close = p + (Math.random() - 0.48) * vol;
+    out.push({ open, close, high: Math.max(open,close)*(1+Math.random()*0.003), low: Math.min(open,close)*(1-Math.random()*0.003), time: now - i*60000, volume: Math.random()*1e6 });
+    p = close;
+  }
+  return out;
+}
+
+function fmt(n: number, decimals = 2): string {
+  if (n >= 1e6) return `$${(n/1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `$${(n/1e3).toFixed(1)}K`;
+  return `$${n.toFixed(decimals)}`;
+}
+
+function fmtPrice(p: number): string { return p > 100 ? `$${p.toFixed(2)}` : p > 1 ? `$${p.toFixed(4)}` : `$${p.toFixed(6)}`; }
+
+// ─── CANDLESTICK CHART ────────────────────────────────────────────────────────
+function CandleChart({ candles, color }: { candles: Candle[]; color: string }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const el = ref.current; if (!el || !candles.length) return;
+    const ctx = el.getContext("2d")!;
+    const W = el.width, H = el.height;
+    ctx.clearRect(0, 0, W, H);
+    const pad = { t:16, b:36, l:8, r:64 };
+    const cw = W - pad.l - pad.r, ch = H - pad.t - pad.b;
+    const maxP = Math.max(...candles.map(c => c.high));
+    const minP = Math.min(...candles.map(c => c.low));
+    const rng = maxP - minP || 1;
+    const cw2 = Math.max(2, (cw / candles.length) * 0.65);
+    const px = (i: number) => pad.l + (i + 0.5) * (cw / candles.length);
+    const py = (p: number) => pad.t + ch - ((p - minP) / rng) * ch;
+
+    // Grid lines
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.t + (ch/4)*i;
+      ctx.strokeStyle = "rgba(255,255,255,0.04)"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W-pad.r, y); ctx.stroke();
+      ctx.fillStyle = "rgba(255,255,255,0.3)"; ctx.font = "9px monospace"; ctx.textAlign = "left";
+      ctx.fillText((maxP - (rng/4)*i).toFixed(maxP > 100 ? 0 : 4), W-pad.r+6, y+3);
+    }
+
+    // Volume bars
+    const maxVol = Math.max(...candles.map(c => c.volume));
+    candles.forEach((c, i) => {
+      const bh = (c.volume/maxVol)*(ch*0.12);
+      ctx.fillStyle = c.close >= c.open ? "rgba(46,255,46,0.07)" : "rgba(255,95,31,0.07)";
+      ctx.fillRect(px(i)-cw2/2, H-pad.b-bh, cw2, bh);
+    });
+
+    // Candles
+    candles.forEach((c, i) => {
+      const x = px(i); const isGreen = c.close >= c.open;
+      ctx.strokeStyle = isGreen ? "#2EFF2E" : "#FF5F1F"; ctx.fillStyle = isGreen ? "#2EFF2E" : "#FF5F1F"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x, py(c.high)); ctx.lineTo(x, py(c.low)); ctx.stroke();
+      const bt = py(Math.max(c.open,c.close)), bb = py(Math.min(c.open,c.close));
+      ctx.fillRect(x-cw2/2, bt, cw2, Math.max(1,bb-bt));
+    });
+
+    // Last price line
+    const lastClose = candles[candles.length-1].close;
+    ctx.strokeStyle = color + "88"; ctx.setLineDash([4,4]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(pad.l, py(lastClose)); ctx.lineTo(W-pad.r, py(lastClose)); ctx.stroke();
+    ctx.setLineDash([]);
+  }, [candles, color]);
+
+  return <canvas ref={ref} width={900} height={300} style={{ width:"100%", height:"100%", display:"block" }} />;
+}
+
+// ─── ORDER BOOK ───────────────────────────────────────────────────────────────
+function OrderBook({ price }: { price: number }) {
+  const asks = useMemo(() => Array.from({length:7},(_,i)=>({ price:(price*(1+(7-i)*0.0008)).toFixed(price>100?2:5), size:(Math.random()*40+5).toFixed(2), depth:Math.random() })),[price]);
+  const bids = useMemo(() => Array.from({length:7},(_,i)=>({ price:(price*(1-(i+1)*0.0008)).toFixed(price>100?2:5), size:(Math.random()*40+5).toFixed(2), depth:Math.random() })),[price]);
+  return (
+    <div className="font-mono text-[10px]">
+      <div className="grid grid-cols-3 gap-1 mb-2 text-white/30 text-[9px] tracking-wider px-1"><span>PRICE</span><span className="text-right">SIZE</span><span className="text-right">DEPTH</span></div>
+      {asks.map((o,i)=>(
+        <div key={i} className="grid grid-cols-3 gap-1 px-1 py-[2px] relative mb-[1px]">
+          <div className="absolute right-0 top-0 bottom-0 rounded" style={{width:`${o.depth*100}%`,background:"rgba(255,95,31,0.08)"}}/>
+          <span className="text-gvc-orange z-10">{o.price}</span>
+          <span className="text-right text-white/50 z-10">{o.size}</span>
+          <span className="text-right text-white/25 z-10">{(o.depth*100).toFixed(0)}%</span>
+        </div>
+      ))}
+      <div className="flex justify-center py-2 my-1 bg-white/[0.03] rounded">
+        <span className="text-gvc-gold font-display text-sm font-bold tracking-widest">{fmtPrice(price)}</span>
+      </div>
+      {bids.map((o,i)=>(
+        <div key={i} className="grid grid-cols-3 gap-1 px-1 py-[2px] relative mb-[1px]">
+          <div className="absolute left-0 top-0 bottom-0 rounded" style={{width:`${o.depth*100}%`,background:"rgba(46,255,46,0.08)"}}/>
+          <span className="text-gvc-green z-10">{o.price}</span>
+          <span className="text-right text-white/50 z-10">{o.size}</span>
+          <span className="text-right text-white/25 z-10">{(o.depth*100).toFixed(0)}%</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ─── BADGE CARD ───────────────────────────────────────────────────────────────
+function BadgeCard({ badge, unlocked }: { badge: Badge; unlocked: boolean }) {
+  const rc = RARITY_COLORS[badge.rarity];
+  return (
+    <motion.div whileHover={unlocked?{scale:1.04}:{}} className={`rounded-2xl bg-gvc-dark border p-4 text-center transition-all ${unlocked?"border-white/10 card-glow":"border-white/[0.04] opacity-50 grayscale"}`}
+      style={unlocked?{borderTop:`2px solid ${rc}44`}:{}}>
+      <div className="text-3xl mb-2">{badge.icon}</div>
+      <div className={`font-display text-xs font-bold mb-1 ${unlocked?"text-white":"text-white/30"}`}>{badge.name}</div>
+      <div className={`text-[9px] mb-2 ${unlocked?"text-white/50":"text-white/20"}`}>{badge.desc}</div>
+      <span className="text-[8px] tracking-widest uppercase px-2 py-[2px] rounded-full" style={{background:`${rc}18`, color:unlocked?rc:"#666", border:`1px solid ${rc}30`}}>{badge.rarity}</span>
+      {!unlocked && <div className="absolute top-2 right-2 text-xs">🔒</div>}
+    </motion.div>
+  );
+}
+
+// ─── STAT CARD ────────────────────────────────────────────────────────────────
+function StatCard({ label, value, sub, accent = false }: { label: string; value: string; sub?: string; accent?: boolean }) {
+  return (
+    <motion.div initial={{opacity:0,y:16}} animate={{opacity:1,y:0}} className="bg-gvc-dark border border-white/[0.07] rounded-2xl p-5 card-glow">
+      <p className="font-body text-xs text-white/40 uppercase tracking-widest mb-1">{label}</p>
+      <p className={`font-display text-2xl font-bold ${accent?"text-shimmer":"text-gvc-gold"}`}>{value}</p>
+      {sub && <p className="font-body text-xs text-white/30 mt-1">{sub}</p>}
+    </motion.div>
+  );
+}
+
+// ─── MAIN APP ─────────────────────────────────────────────────────────────────
+export default function Liquidra() {
+  // Market
+  const [market, setMarket] = useState(MARKETS[0]);
+  const [prices, setPrices] = useState<Record<string,number>>(()=>Object.fromEntries(MARKETS.map(m=>[m.symbol,m.defaultPrice])));
+  const [changes, setChanges] = useState<Record<string,number>>(()=>Object.fromEntries(MARKETS.map(m=>[m.symbol,(Math.random()-0.4)*5])));
+  const [candles, setCandles] = useState<Candle[]>(()=>genCandles(MARKETS[0].defaultPrice));
+  const [gvcStats, setGvcStats] = useState<any>(null);
+  const [ethPrice, setEthPrice] = useState(3400);
+
+  // Trading
+  const [side, setSide] = useState<"long"|"short">("long");
+  const [orderType, setOrderType] = useState<"market"|"limit"|"stop">("market");
+  const [leverage, setLeverage] = useState(10);
+  const [collateral, setCollateral] = useState("100");
+  const [limitPrice, setLimitPrice] = useState("");
+  const [positions, setPositions] = useState<Position[]>([]);
+  const [closedTrades, setClosedTrades] = useState<{pnl:number;win:boolean}[]>([]);
+
+  // UI
+  const [tab, setTab] = useState<"trade"|"positions"|"leaderboard"|"badges"|"stats">("trade");
+  const [walletConnected, setWalletConnected] = useState(false);
+  const [walletAddress, setWalletAddress] = useState("");
+  const [balance, setBalance] = useState(10000);
+  const [audioOn, setAudioOn] = useState(true);
+  const [tf, setTf] = useState("1m");
+  const [showBadgeFlash, setShowBadgeFlash] = useState<Badge|null>(null);
+  const [unlockedBadges, setUnlockedBadges] = useState<string[]>([]);
+  const [priceFlash, setPriceFlash] = useState<Record<string,string>>({});
+  const [fundingRate, setFundingRate] = useState(0.0023);
+  const [oi, setOi] = useState({ long:48.2, short:41.8 });
+  const [totalVolume, setTotalVolume] = useState(0);
+
+  // Derived
+  const curPrice = prices[market.symbol] || market.defaultPrice;
+  const coll = parseFloat(collateral)||0;
+  const posSize = coll * leverage;
+  const liqPrice = side==="long" ? curPrice*(1-1/leverage*0.9) : curPrice*(1+1/leverage*0.9);
+  const totalPnL = closedTrades.reduce((a,t)=>a+t.pnl,0);
+  const winRate = closedTrades.length ? (closedTrades.filter(t=>t.win).length/closedTrades.length*100) : 0;
+  const longRatio = oi.long/(oi.long+oi.short)*100;
+
+  // ── Fetch live prices ──
+  useEffect(()=>{
+    const fetchPrices = async()=>{
+      try {
+        const r = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=ethereum,solana,bitcoin&vs_currencies=usd");
+        const d = await r.json();
+        setPrices(prev=>({...prev,
+          "ETH/USDC": d.ethereum?.usd || prev["ETH/USDC"],
+          "SOL/USDC": d.solana?.usd    || prev["SOL/USDC"],
+          "BTC/USDC": d.bitcoin?.usd   || prev["BTC/USDC"],
+        }));
+        setEthPrice(d.ethereum?.usd || 3400);
+      } catch {}
+    };
+    fetchPrices();
+    const iv = setInterval(fetchPrices, 30000);
+    return ()=>clearInterval(iv);
+  },[]);
+
+  // ── Fetch GVC stats ──
+  useEffect(()=>{
+    fetch("https://api-hazel-pi-72.vercel.app/api/stats").then(r=>r.json()).then(setGvcStats).catch(()=>{});
+  },[]);
+
+  // ── Price simulation ──
+  useEffect(()=>{
+    const iv = setInterval(()=>{
+      setPrices(prev=>{
+        const next={...prev}; const flash:Record<string,string>={};
+        MARKETS.forEach(m=>{
+          const drift=(Math.random()-0.488)*0.002;
+          const np=Math.max(0.000001,prev[m.symbol]*(1+drift));
+          flash[m.symbol]=np>prev[m.symbol]?"up":np<prev[m.symbol]?"dn":"";
+          next[m.symbol]=np;
+        });
+        setPriceFlash(flash); setTimeout(()=>setPriceFlash({}),350);
+        return next;
+      });
+      setChanges(prev=>{
+        const n={...prev};
+        MARKETS.forEach(m=>{ n[m.symbol]=prev[m.symbol]+(Math.random()-0.49)*0.04; });
+        return n;
+      });
+      setFundingRate(r=>r+(Math.random()-0.5)*0.00008);
+      setOi(o=>({ long:o.long+(Math.random()-0.49)*0.1, short:o.short+(Math.random()-0.51)*0.1 }));
+      if(audioOn && Math.random()>0.8) Audio.play("tick");
+    }, 900);
+    return ()=>clearInterval(iv);
+  },[audioOn]);
+
+  // ── Candle update ──
+  useEffect(()=>{
+    const iv = setInterval(()=>{
+      setCandles(prev=>{
+        const last=prev[prev.length-1], p=prices[market.symbol]||market.defaultPrice;
+        return [...prev.slice(-79),{ open:last.close, close:p, high:Math.max(last.close,p)*(1+Math.random()*0.0015), low:Math.min(last.close,p)*(1-Math.random()*0.0015), time:Date.now(), volume:Math.random()*5e5 }];
+      });
+    }, 3000);
+    return ()=>clearInterval(iv);
+  },[market, prices]);
+
+  // ── P&L update ──
+  useEffect(()=>{
+    if(!positions.length) return;
+    const iv = setInterval(()=>{
+      setPositions(prev=>prev.map(p=>{
+        const cp=prices[p.symbol]||p.entryPrice;
+        const pnl=p.side==="long"?(cp-p.entryPrice)*p.size*p.leverage:(p.entryPrice-cp)*p.size*p.leverage;
+        const liq=p.side==="long"?p.entryPrice*(1-1/p.leverage*0.9):p.entryPrice*(1+1/p.leverage*0.9);
+        const near=p.side==="long"?cp<liq*1.06:cp>liq*0.94;
+        if(near && audioOn) Audio.play("liq");
+        return {...p, currentPrice:cp, pnl, liqPrice:liq, isNearLiq:near};
+      }));
+    }, 1000);
+    return ()=>clearInterval(iv);
+  },[positions, prices, audioOn]);
+
+  // ── Unlock badge ──
+  const unlockBadge = useCallback((id: string)=>{
+    if(unlockedBadges.includes(id)) return;
+    setUnlockedBadges(b=>[...b,id]);
+    const b = BADGES.find(x=>x.id===id);
+    if(b){
+      setShowBadgeFlash(b);
+      setTimeout(()=>setShowBadgeFlash(null),3500);
+      if(audioOn) Audio.play("badge");
+      toast(`🏅 Badge Unlocked: ${b.name}`, { icon:"🎖️", duration:4000, style:{ background:"#1F1F1F", border:"1px solid #FFE048aa", color:"#FFE048" } });
+    }
+  },[unlockedBadges, audioOn]);
+
+  // ── Open position ──
+  const openPosition = useCallback(()=>{
+    if(!walletConnected){ toast.error("Connect your wallet first!"); return; }
+    if(!coll||coll<=0||coll>balance){ toast.error("Invalid collateral amount"); return; }
+    const entry = orderType==="limit" ? parseFloat(limitPrice)||curPrice : curPrice;
+    const pos: Position = {
+      id:Date.now(), symbol:market.symbol, side, leverage, size:coll/entry,
+      entryPrice:entry, currentPrice:entry, collateral:coll,
+      pnl:0, liqPrice:side==="long"?entry*(1-1/leverage*0.9):entry*(1+1/leverage*0.9),
+      isNearLiq:false,
+    };
+    setPositions(p=>[...p,pos]);
+    setBalance(b=>b-coll);
+    setTotalVolume(v=>v+coll*leverage);
+    if(audioOn) Audio.play(side==="buy"?"buy":side==="long"?"buy":"sell");
+    toast.success(`${side.toUpperCase()} ${market.symbol} @ ${fmtPrice(entry)} · ${leverage}×`, { icon: side==="long"?"▲":"▼" });
+
+    // Badge checks
+    if(unlockedBadges.length===0) unlockBadge("genesis");
+    if(coll*leverage>=50000) unlockBadge("whale");
+    if(market.symbol==="VIBESTR") unlockBadge("vibestr");
+  },[walletConnected, coll, balance, curPrice, limitPrice, market, side, leverage, orderType, audioOn, unlockedBadges, unlockBadge]);
+
+  // ── Close position ──
+  const closePosition = useCallback((id: number)=>{
+    const pos = positions.find(p=>p.id===id); if(!pos) return;
+    setPositions(p=>p.filter(x=>x.id!==id));
+    setBalance(b=>b+pos.collateral+pos.pnl);
+    setClosedTrades(t=>[...t,{pnl:pos.pnl, win:pos.pnl>0}]);
+    if(audioOn) Audio.play("close");
+    const sign = pos.pnl>=0 ? "+" : "";
+    if(pos.pnl>=0) toast.success(`Closed ${pos.symbol} · P&L: ${sign}$${pos.pnl.toFixed(2)}`, { icon:"✓" });
+    else toast.error(`Closed ${pos.symbol} · P&L: ${sign}$${pos.pnl.toFixed(2)}`, { icon:"✗" });
+
+    if(pos.isNearLiq) unlockBadge("ironclad");
+    if(pos.pnl/pos.collateral >= 5) unlockBadge("rocketman");
+    if(Date.now()-pos.id > 600000) unlockBadge("diamond");
+    const wins = [...closedTrades,{pnl:pos.pnl,win:pos.pnl>0}];
+    const streak = wins.slice(-5).every(t=>t.win);
+    if(wins.length>=5 && streak) unlockBadge("streak");
+    if(totalVolume+coll*leverage>=500000) unlockBadge("volume");
+  },[positions, audioOn, closedTrades, totalVolume, coll, leverage, unlockBadge]);
+
+  // ── Connect wallet ──
+  const connectWallet = ()=>{
+    const addr = `${Math.random().toString(36).substr(2,4).toUpperCase()}...${Math.random().toString(36).substr(2,4).toUpperCase()}.eth`;
+    setWalletConnected(true); setWalletAddress(addr);
+    unlockBadge("gvc_og");
+    toast.success(`Wallet connected · ${addr}`, { icon:"🤙" });
+  };
+
+  return (
+    <div className="min-h-screen relative" style={{background:"#050505"}}>
+      <style>{`
+        @keyframes slideUp{from{transform:translateY(20px);opacity:0}to{transform:translateY(0);opacity:1}}
+        @keyframes badgePop{from{transform:scale(0.4);opacity:0}to{transform:scale(1);opacity:1}}
+        @keyframes priceUp{0%,100%{background:transparent}50%{background:rgba(46,255,46,0.15)}}
+        @keyframes priceDn{0%,100%{background:transparent}50%{background:rgba(255,95,31,0.15)}}
+        input[type=range]{-webkit-appearance:none;appearance:none;height:3px;background:rgba(255,255,255,0.08);border-radius:2px}
+        input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#FFE048;cursor:pointer;box-shadow:0 0 10px rgba(255,224,72,0.5)}
+        input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none}
+        .flash-up{animation:priceUp 0.35s ease}
+        .flash-dn{animation:priceDn 0.35s ease}
+      `}</style>
+
+      {/* Ember particles */}
+      {[...Array(8)].map((_,i)=>(
+        <div key={i} className="ember" style={{ left:`${10+i*11}%`, top:`${20+i*8}%`, animationDelay:`${i*0.7}s`, animationDuration:`${5+i*1.2}s` }}/>
+      ))}
+
+      {/* ── HEADER ── */}
+      <header className="sticky top-0 z-50 border-b border-white/[0.07] backdrop-blur-xl" style={{background:"rgba(5,5,5,0.92)"}}>
+        <div className="flex items-center justify-between px-5 h-14">
+          {/* Logo */}
+          <div className="flex items-center gap-3">
+            <motion.div whileHover={{scale:1.05}} className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-xl flex items-center justify-center text-gvc-black font-display font-black text-sm"
+                style={{background:"linear-gradient(135deg,#FFE048,#FF5F1F)",boxShadow:"0 0 20px rgba(255,224,72,0.35)"}}>L</div>
+              <div>
+                <div className="font-display font-black text-sm tracking-[0.2em] text-shimmer">LIQUIDRA</div>
+                <div className="text-[8px] text-white/25 tracking-[0.15em] -mt-[2px]">PERPS · POWERED BY GVC</div>
+              </div>
+            </motion.div>
+
+            {/* Nav tabs */}
+            <nav className="flex gap-1 ml-4">
+              {(["trade","positions","leaderboard","badges","stats"] as const).map(t=>(
+                <button key={t} onClick={()=>setTab(t)}
+                  className={`text-[9px] tracking-[0.15em] uppercase px-3 py-1.5 rounded-lg transition-all font-body ${tab===t?"bg-gvc-gold/10 text-gvc-gold border border-gvc-gold/20":"text-white/35 hover:text-white/60 border border-transparent"}`}>
+                  {t}{t==="positions" && positions.length>0 && <span className="ml-1 bg-gvc-orange/90 text-[7px] rounded-full px-1 text-white">{positions.length}</span>}
+                </button>
+              ))}
+            </nav>
+          </div>
+
+          {/* Right */}
+          <div className="flex items-center gap-3">
+            <div className="text-[9px] text-white/30 tracking-wider">
+              FUND <span className={fundingRate>0?"text-gvc-orange":"text-gvc-green"}>{fundingRate>0?"+":""}{(fundingRate*100).toFixed(4)}%</span>
+            </div>
+            <button onClick={()=>{setAudioOn(a=>!a); Audio.muted=audioOn;}}
+              className={`text-[9px] tracking-wider px-2 py-1 rounded border transition-all ${audioOn?"border-gvc-gold/20 text-gvc-gold":"border-white/10 text-white/25"}`}>
+              {audioOn?"♪ ON":"♪ OFF"}
+            </button>
+            {walletConnected ? (
+              <div className="flex items-center gap-2 bg-gvc-gold/5 border border-gvc-gold/20 rounded-xl px-3 py-1.5">
+                <span className="w-2 h-2 rounded-full bg-gvc-green animate-pulse"/>
+                <span className="text-[9px] text-gvc-gold tracking-wider">{walletAddress}</span>
+                <span className="text-white/20">|</span>
+                <span className="text-[9px] text-white/60">${balance.toLocaleString(undefined,{maximumFractionDigits:0})}</span>
+              </div>
+            ):(
+              <motion.button whileHover={{scale:1.03}} whileTap={{scale:0.97}} onClick={connectWallet}
+                className="bg-gvc-gold text-gvc-black font-display font-black text-[10px] tracking-[0.15em] px-4 py-2 rounded-xl hover:shadow-[0_0_20px_rgba(255,224,72,0.4)] transition-all">
+                🤙 CONNECT WALLET
+              </motion.button>
+            )}
+          </div>
+        </div>
+
+        {/* Ticker */}
+        <div className="flex gap-1 px-5 pb-2 overflow-x-auto scrollbar-none">
+          {MARKETS.map(m=>{
+            const p = prices[m.symbol]; const ch = changes[m.symbol]; const fl = priceFlash[m.symbol];
+            return (
+              <button key={m.symbol} onClick={()=>{setMarket(m);setCandles(genCandles(prices[m.symbol]||m.defaultPrice));}}
+                className={`flex items-center gap-2 px-3 py-1 rounded-lg text-[10px] whitespace-nowrap transition-all ${market.symbol===m.symbol?"bg-gvc-gold/8 border border-gvc-gold/20":"border border-transparent hover:bg-white/[0.03]"} ${fl==="up"?"flash-up":fl==="dn"?"flash-dn":""}`}>
+                <span style={{color:m.color}}>{m.icon}</span>
+                <span className="font-body font-semibold text-white/80">{m.base}</span>
+                <span className="font-body text-white/70">{fmtPrice(p)}</span>
+                <span className={`text-[9px] ${ch>=0?"text-gvc-green":"text-gvc-orange"}`}>{ch>=0?"▲":"▼"}{Math.abs(ch).toFixed(2)}%</span>
+              </button>
+            );
+          })}
+        </div>
+      </header>
+
+      {/* ── MAIN ── */}
+      <main className="px-5 py-4 relative z-10">
+
+        {/* ══ TRADE TAB ══ */}
+        {tab==="trade" && (
+          <div className="grid gap-3" style={{gridTemplateColumns:"220px 1fr 260px"}}>
+
+            {/* LEFT */}
+            <div className="flex flex-col gap-3">
+              {/* Markets */}
+              <div className="bg-gvc-dark border border-white/[0.07] rounded-2xl p-3">
+                <p className="text-[9px] tracking-[0.15em] text-white/30 mb-2 uppercase">Markets</p>
+                {MARKETS.map(m=>{
+                  const p=prices[m.symbol], ch=changes[m.symbol];
+                  return (
+                    <button key={m.symbol} onClick={()=>{setMarket(m);setCandles(genCandles(p));}}
+                      className={`w-full flex justify-between items-center p-2 rounded-xl mb-1 transition-all text-left ${market.symbol===m.symbol?"bg-gvc-gold/6 border border-gvc-gold/15":"hover:bg-white/[0.02] border border-transparent"}`}>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm" style={{color:m.color}}>{m.icon}</span>
+                        <div>
+                          <div className="text-[10px] text-white font-semibold leading-none">{m.base}</div>
+                          <div className="text-[8px] text-white/30 mt-[2px]">{m.symbol}</div>
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[10px] text-white">{fmtPrice(p)}</div>
+                        <div className={`text-[8px] ${ch>=0?"text-gvc-green":"text-gvc-orange"}`}>{ch>=0?"+":""}{ch.toFixed(2)}%</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              {/* Order Book */}
+              <div className="bg-gvc-dark border border-white/[0.07] rounded-2xl p-3 flex-1">
+                <p className="text-[9px] tracking-[0.15em] text-white/30 mb-2 uppercase">Order Book</p>
+                <OrderBook price={curPrice}/>
+              </div>
+            </div>
+
+            {/* CENTER */}
+            <div className="flex flex-col gap-3">
+              {/* Chart card */}
+              <div className="bg-gvc-dark border border-white/[0.07] rounded-2xl p-4">
+                <div className="flex justify-between items-start mb-3">
+                  <div>
+                    <div className="flex items-baseline gap-3">
+                      <span className="text-[9px] tracking-widest uppercase" style={{color:market.color}}>{market.icon} {market.symbol}</span>
+                    </div>
+                    <div className="font-display font-black text-3xl mt-1" style={{color:changes[market.symbol]>=0?"#2EFF2E":"#FF5F1F"}}>
+                      {fmtPrice(curPrice)}
+                    </div>
+                    <div className={`text-xs mt-1 ${changes[market.symbol]>=0?"text-gvc-green":"text-gvc-orange"}`}>
+                      {changes[market.symbol]>=0?"▲":"▼"} {Math.abs(changes[market.symbol]).toFixed(2)}% (24h)
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-2 items-end">
+                    <div className="flex gap-1">
+                      {["1m","5m","15m","1h","4h","1d"].map(t=>(
+                        <button key={t} onClick={()=>setTf(t)} className={`text-[8px] px-2 py-[2px] rounded transition-all ${tf===t?"bg-gvc-gold/15 text-gvc-gold border border-gvc-gold/25":"text-white/25 border border-transparent hover:text-white/50"}`}>{t}</button>
+                      ))}
+                    </div>
+                    <div className="flex gap-4">
+                      {[
+                        {l:"OI LONG",   v:`$${oi.long.toFixed(1)}M`},
+                        {l:"OI SHORT",  v:`$${oi.short.toFixed(1)}M`},
+                        {l:"FUNDING",   v:`${fundingRate>0?"+":""}${(fundingRate*100).toFixed(4)}%`},
+                      ].map(s=>(
+                        <div key={s.l} className="text-right">
+                          <div className="text-[8px] text-white/25 tracking-wider">{s.l}</div>
+                          <div className="text-[10px] text-white/70">{s.v}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                {/* Chart */}
+                <div className="rounded-xl overflow-hidden border border-white/[0.04]" style={{height:300,background:"rgba(0,0,0,0.4)"}}>
+                  <CandleChart candles={candles} color={market.color}/>
+                </div>
+                {/* Long/Short bar */}
+                <div className="mt-3">
+                  <div className="flex justify-between text-[8px] tracking-wider mb-1">
+                    <span className="text-gvc-green">LONG {longRatio.toFixed(1)}%</span>
+                    <span className="text-white/25">OPEN INTEREST RATIO</span>
+                    <span className="text-gvc-orange">SHORT {(100-longRatio).toFixed(1)}%</span>
+                  </div>
+                  <div className="h-[3px] rounded-full overflow-hidden" style={{background:"rgba(255,255,255,0.06)"}}>
+                    <div className="h-full rounded-full transition-all duration-700" style={{width:`${longRatio}%`,background:"linear-gradient(90deg,#2EFF2E,#FFE048)"}}/>
+                  </div>
+                </div>
+              </div>
+
+              {/* Open positions inline */}
+              {positions.length>0 && (
+                <div className="bg-gvc-dark border border-white/[0.07] rounded-2xl p-4">
+                  <p className="text-[9px] tracking-[0.15em] text-white/30 mb-3 uppercase">Open Positions ({positions.length})</p>
+                  <div className="font-mono text-[9px]">
+                    <div className="grid gap-1 mb-2 text-white/25 tracking-wider" style={{gridTemplateColumns:"90px 55px 65px 75px 75px 75px 65px 65px"}}>
+                      {["MARKET","SIDE","SIZE","ENTRY","MARK","LIQ","PNL","ACTION"].map(h=><span key={h}>{h}</span>)}
+                    </div>
+                    {positions.map(p=>(
+                      <div key={p.id} className={`grid gap-1 py-1.5 px-1 rounded-lg mb-1 items-center transition-all ${p.isNearLiq?"bg-gvc-orange/5 border border-gvc-orange/20":"bg-white/[0.02] border border-transparent"}`}
+                        style={{gridTemplateColumns:"90px 55px 65px 75px 75px 75px 65px 65px"}}>
+                        <span className="text-white/80">{p.symbol}</span>
+                        <span className={`font-bold ${p.side==="long"?"text-gvc-green":"text-gvc-orange"}`}>{p.side.toUpperCase()}</span>
+                        <span className="text-white/60">{p.leverage}×</span>
+                        <span className="text-white/50">{fmtPrice(p.entryPrice)}</span>
+                        <span className="text-white/70">{fmtPrice(p.currentPrice)}</span>
+                        <span className="text-gvc-orange/80">{fmtPrice(p.liqPrice)}</span>
+                        <span className={`font-bold ${p.pnl>=0?"text-gvc-green":"text-gvc-orange"}`}>{p.pnl>=0?"+":""}{p.pnl.toFixed(2)}</span>
+                        <button onClick={()=>closePosition(p.id)} className="bg-gvc-orange/10 border border-gvc-orange/20 text-gvc-orange px-2 py-[2px] rounded-lg hover:bg-gvc-orange/20 transition-all text-[8px]">CLOSE</button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* RIGHT: Trade Panel */}
+            <div className="bg-gvc-dark border border-white/[0.07] rounded-2xl p-4 sticky top-20">
+              {/* Long / Short */}
+              <div className="grid grid-cols-2 gap-2 mb-4">
+                {(["long","short"] as const).map(s=>(
+                  <button key={s} onClick={()=>setSide(s)}
+                    className={`py-2.5 rounded-xl font-display font-bold text-xs tracking-[0.12em] uppercase transition-all ${side===s
+                      ? s==="long" ? "bg-gvc-green/15 text-gvc-green border-2 border-gvc-green/30" : "bg-gvc-orange/15 text-gvc-orange border-2 border-gvc-orange/30"
+                      : "bg-white/[0.03] text-white/30 border-2 border-transparent hover:border-white/10"}`}>
+                    {s==="long"?"▲ LONG":"▼ SHORT"}
+                  </button>
+                ))}
+              </div>
+
+              {/* Order type */}
+              <div className="flex gap-1 mb-4">
+                {(["market","limit","stop"] as const).map(ot=>(
+                  <button key={ot} onClick={()=>setOrderType(ot)}
+                    className={`flex-1 py-1.5 rounded-lg text-[9px] tracking-wider uppercase transition-all ${orderType===ot?"bg-gvc-gold/10 text-gvc-gold border border-gvc-gold/20":"text-white/30 border border-white/[0.06] hover:text-white/50"}`}>
+                    {ot}
+                  </button>
+                ))}
+              </div>
+
+              {/* Mark price */}
+              <div className="flex justify-between items-center bg-black/30 rounded-xl px-3 py-2 mb-3 border border-white/[0.04]">
+                <span className="text-[9px] text-white/30 tracking-wider">MARK PRICE</span>
+                <span className="font-display font-bold text-sm text-gvc-gold">{fmtPrice(curPrice)}</span>
+              </div>
+
+              {/* Limit price */}
+              {orderType==="limit" && (
+                <div className="mb-3">
+                  <p className="text-[9px] text-white/30 tracking-wider mb-1.5">LIMIT PRICE</p>
+                  <input type="number" value={limitPrice} onChange={e=>setLimitPrice(e.target.value)} placeholder={curPrice.toFixed(2)}
+                    className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-gvc-gold font-mono text-sm outline-none focus:border-gvc-gold/30 transition-all"/>
+                </div>
+              )}
+
+              {/* Collateral */}
+              <div className="mb-3">
+                <div className="flex justify-between mb-1.5">
+                  <span className="text-[9px] text-white/30 tracking-wider">COLLATERAL (USDC)</span>
+                  <span className="text-[9px] text-white/25">${balance.toLocaleString(undefined,{maximumFractionDigits:0})}</span>
+                </div>
+                <div className="relative">
+                  <input type="number" value={collateral} onChange={e=>setCollateral(e.target.value)}
+                    className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2.5 text-white font-mono text-sm outline-none focus:border-gvc-gold/30 transition-all pr-28"/>
+                  <div className="absolute right-2 top-1/2 -translate-y-1/2 flex gap-1">
+                    {[25,50,100].map(pct=>(
+                      <button key={pct} onClick={()=>setCollateral((balance*pct/100).toFixed(0))}
+                        className="bg-gvc-gold/10 text-gvc-gold text-[8px] px-1.5 py-[2px] rounded-md hover:bg-gvc-gold/20 transition-all">{pct}%</button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Leverage */}
+              <div className="mb-4">
+                <div className="flex justify-between mb-1.5">
+                  <span className="text-[9px] text-white/30 tracking-wider">LEVERAGE</span>
+                  <span className="font-display font-bold text-gvc-gold">{leverage}×</span>
+                </div>
+                <input type="range" min="1" max="100" value={leverage} onChange={e=>setLeverage(parseInt(e.target.value))} className="w-full mb-2"/>
+                <div className="flex gap-1">
+                  {[1,2,5,10,20,50,100].map(l=>(
+                    <button key={l} onClick={()=>setLeverage(l)}
+                      className={`flex-1 py-1 rounded-lg text-[8px] transition-all ${leverage===l?"bg-gvc-gold/15 text-gvc-gold border border-gvc-gold/25":"text-white/25 border border-white/[0.06] hover:text-white/50"}`}>{l}×</button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Summary */}
+              <div className="bg-black/30 rounded-xl p-3 mb-4 border border-white/[0.04] space-y-1.5">
+                {[
+                  {l:"Position Size", v:`$${posSize.toLocaleString(undefined,{maximumFractionDigits:0})}`},
+                  {l:"Entry Price",   v:fmtPrice(curPrice)},
+                  {l:"Liq. Price",    v:fmtPrice(liqPrice), c:"text-gvc-orange"},
+                  {l:"Fee (0.04%)",   v:`$${(posSize*0.0004).toFixed(2)}`},
+                ].map(r=>(
+                  <div key={r.l} className="flex justify-between text-[10px]">
+                    <span className="text-white/30">{r.l}</span>
+                    <span className={r.c||"text-white/60"}>{r.v}</span>
+                  </div>
+                ))}
+              </div>
+
+              {/* Submit */}
+              <motion.button whileHover={{scale:1.02}} whileTap={{scale:0.97}} onClick={openPosition}
+                className={`w-full py-3.5 rounded-xl font-display font-black text-xs tracking-[0.15em] uppercase transition-all ${
+                  side==="long"
+                    ? "bg-gvc-green text-gvc-black shadow-[0_0_25px_rgba(46,255,46,0.25)] hover:shadow-[0_0_35px_rgba(46,255,46,0.4)]"
+                    : "text-white shadow-[0_0_25px_rgba(255,95,31,0.25)] hover:shadow-[0_0_35px_rgba(255,95,31,0.4)]"
+                }`}
+                style={side==="short"?{background:"linear-gradient(135deg,#FF5F1F,#FF3300)"}:{}}>
+                {side==="long"?"▲ OPEN LONG":"▼ OPEN SHORT"} {leverage}×
+              </motion.button>
+
+              {leverage>25 && (
+                <motion.div initial={{opacity:0}} animate={{opacity:1}} className="mt-2 text-center text-[9px] text-gvc-orange/70 tracking-wider">
+                  ⚠ HIGH LEVERAGE · RISK OF LIQUIDATION
+                </motion.div>
+              )}
+
+              {/* GVC Stats mini */}
+              {gvcStats && (
+                <div className="mt-4 pt-4 border-t border-white/[0.06]">
+                  <p className="text-[8px] tracking-[0.15em] text-white/20 mb-2">GVC COLLECTION</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {[
+                      {l:"Floor",   v:`${gvcStats.floorPrice?.toFixed(3)||"—"} ETH`},
+                      {l:"Owners",  v:(gvcStats.numOwners||"—").toLocaleString()},
+                      {l:"24h Vol", v:`${gvcStats.volume24h?.toFixed(2)||"—"} ETH`},
+                      {l:"Avg",     v:`${gvcStats.avgPrice?.toFixed(3)||"—"} ETH`},
+                    ].map(s=>(
+                      <div key={s.l} className="bg-black/20 rounded-lg p-2">
+                        <div className="text-[8px] text-white/20">{s.l}</div>
+                        <div className="text-[10px] text-gvc-gold font-mono">{s.v}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ══ POSITIONS TAB ══ */}
+        {tab==="positions" && (
+          <motion.div initial={{opacity:0,y:12}} animate={{opacity:1,y:0}} className="max-w-5xl">
+            <p className="text-[9px] tracking-[0.2em] text-white/30 uppercase mb-4">Position Manager</p>
+            {positions.length===0 ? (
+              <div className="text-center py-20 text-white/20">
+                <div className="font-display text-5xl mb-3">◎</div>
+                <div className="font-display text-sm tracking-[0.2em]">NO OPEN POSITIONS</div>
+                <div className="font-body text-xs mt-1 text-white/15">Open a trade from the Trade tab</div>
+              </div>
+            ) : positions.map(p=>(
+              <motion.div key={p.id} initial={{opacity:0,x:-20}} animate={{opacity:1,x:0}}
+                className={`bg-gvc-dark rounded-2xl p-5 mb-3 border transition-all ${p.isNearLiq?"border-gvc-orange/30 shadow-[0_0_20px_rgba(255,95,31,0.1)]":"border-white/[0.07]"}`}>
+                <div className="flex justify-between items-start mb-4">
+                  <div>
+                    <div className="flex items-center gap-3 mb-1">
+                      <span className="font-display font-bold text-lg text-white">{p.symbol}</span>
+                      <span className={`text-[10px] font-bold tracking-[0.1em] px-2 py-[2px] rounded-lg ${p.side==="long"?"bg-gvc-green/15 text-gvc-green":"bg-gvc-orange/15 text-gvc-orange"}`}>{p.side.toUpperCase()} {p.leverage}×</span>
+                      {p.isNearLiq && <span className="text-[9px] bg-gvc-orange/20 text-gvc-orange px-2 py-[2px] rounded-lg animate-pulse">⚠ NEAR LIQUIDATION</span>}
+                    </div>
+                    <div className={`font-display font-black text-3xl ${p.pnl>=0?"text-gvc-green":"text-gvc-orange"}`}>
+                      {p.pnl>=0?"+":""}{p.pnl.toFixed(2)} USDC
+                      <span className="text-sm font-body font-normal ml-2 opacity-60">({((p.pnl/p.collateral)*100).toFixed(2)}%)</span>
+                    </div>
+                  </div>
+                  <motion.button whileHover={{scale:1.04}} whileTap={{scale:0.96}} onClick={()=>closePosition(p.id)}
+                    className="bg-gvc-orange/10 border border-gvc-orange/25 text-gvc-orange px-5 py-2.5 rounded-xl font-display font-bold text-xs tracking-wider hover:bg-gvc-orange/20 transition-all">
+                    CLOSE POSITION
+                  </motion.button>
+                </div>
+                <div className="grid grid-cols-5 gap-3">
+                  {[
+                    {l:"ENTRY PRICE",  v:fmtPrice(p.entryPrice)},
+                    {l:"MARK PRICE",   v:fmtPrice(p.currentPrice)},
+                    {l:"LIQ. PRICE",   v:fmtPrice(p.liqPrice), c:"text-gvc-orange"},
+                    {l:"COLLATERAL",   v:`$${p.collateral}`},
+                    {l:"POSITION SIZE",v:`$${(p.collateral*p.leverage).toLocaleString(undefined,{maximumFractionDigits:0})}`},
+                  ].map(r=>(
+                    <div key={r.l} className="bg-black/30 rounded-xl p-3">
+                      <div className="text-[8px] text-white/25 tracking-wider mb-1">{r.l}</div>
+                      <div className={`font-mono text-sm ${r.c||"text-white"}`}>{r.v}</div>
+                    </div>
+                  ))}
+                </div>
+                {/* Liq proximity bar */}
+                <div className="mt-4">
+                  <div className="flex justify-between text-[8px] text-white/20 tracking-wider mb-1">
+                    <span>LIQUIDATION DISTANCE</span>
+                    <span>{(Math.abs(p.currentPrice-p.liqPrice)/p.entryPrice*100).toFixed(2)}% away</span>
+                  </div>
+                  <div className="h-1 rounded-full overflow-hidden" style={{background:"rgba(255,255,255,0.05)"}}>
+                    <div className="h-full rounded-full transition-all" style={{ width:`${Math.min(100,Math.max(5,100-Math.abs(p.currentPrice-p.liqPrice)/p.entryPrice*100*20))}%`, background:"linear-gradient(90deg,#2EFF2E,#FFE048,#FF5F1F)" }}/>
+                  </div>
+                </div>
+              </motion.div>
+            ))}
+
+            {/* Trade history */}
+            {closedTrades.length>0 && (
+              <div className="mt-6">
+                <p className="text-[9px] tracking-[0.2em] text-white/30 uppercase mb-3">Trade History ({closedTrades.length})</p>
+                <div className="bg-gvc-dark border border-white/[0.07] rounded-2xl p-4">
+                  <div className="grid grid-cols-3 gap-4 mb-3 text-[8px] text-white/25 tracking-wider">
+                    <span>#</span><span>RESULT</span><span className="text-right">P&L</span>
+                  </div>
+                  {closedTrades.slice(-10).reverse().map((t,i)=>(
+                    <div key={i} className="grid grid-cols-3 gap-4 py-2 border-b border-white/[0.04] text-[11px]">
+                      <span className="text-white/30">#{closedTrades.length-i}</span>
+                      <span className={t.win?"text-gvc-green":"text-gvc-orange"}>{t.win?"✓ WIN":"✗ LOSS"}</span>
+                      <span className={`text-right font-mono ${t.win?"text-gvc-green":"text-gvc-orange"}`}>{t.pnl>=0?"+":""}{t.pnl.toFixed(2)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </motion.div>
+        )}
+
+        {/* ══ LEADERBOARD TAB ══ */}
+        {tab==="leaderboard" && (
+          <motion.div initial={{opacity:0,y:12}} animate={{opacity:1,y:0}} className="max-w-3xl">
+            <div className="flex justify-between items-center mb-4">
+              <p className="text-[9px] tracking-[0.2em] text-white/30 uppercase">Global Leaderboard</p>
+              <span className="text-[9px] text-white/20 tracking-wider">LIVE</span>
+            </div>
+            <div className="bg-gvc-dark border border-white/[0.07] rounded-2xl overflow-hidden">
+              <div className="grid gap-3 px-5 py-3 text-[8px] text-white/25 tracking-widest border-b border-white/[0.06]" style={{gridTemplateColumns:"50px 1fr 1fr 1fr 1fr"}}>
+                <span>RANK</span><span>TRADER</span><span className="text-right">PNL</span><span className="text-right">WIN RATE</span><span className="text-right">VOLUME</span>
+              </div>
+              {LEADERBOARD.map((r,i)=>(
+                <motion.div key={i} initial={{opacity:0,x:-10}} animate={{opacity:1,x:0}} transition={{delay:i*0.04}}
+                  className={`grid gap-3 px-5 py-3.5 items-center border-b border-white/[0.04] ${i===0?"bg-gvc-gold/[0.04]":i===1?"bg-white/[0.015]":i===2?"bg-gvc-orange/[0.03]":""}`}
+                  style={{gridTemplateColumns:"50px 1fr 1fr 1fr 1fr"}}>
+                  <div className="flex items-center gap-2">
+                    <span className="text-base">{r.badge}</span>
+                    <span className={`font-display text-xs font-bold ${i<3?"text-gvc-gold":"text-white/30"}`}>#{r.rank}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold" style={{background:`hsl(${i*37},50%,35%)`}}>{r.address[0]}</div>
+                    <span className="font-mono text-[10px] text-white/80">{r.address}</span>
+                  </div>
+                  <div className="text-right font-display font-bold text-gvc-green text-sm">+${r.pnl.toLocaleString()}</div>
+                  <div className="text-right">
+                    <span className={`font-mono text-xs ${r.winRate>65?"text-gvc-green":r.winRate>55?"text-gvc-gold":"text-gvc-orange"}`}>{r.winRate}%</span>
+                  </div>
+                  <div className="text-right font-mono text-xs text-white/40">${(r.volume/1e6).toFixed(2)}M</div>
+                </motion.div>
+              ))}
+              {/* Your row */}
+              {walletConnected && (
+                <div className="grid gap-3 px-5 py-3.5 items-center bg-gvc-gold/[0.03] border-t border-gvc-gold/15" style={{gridTemplateColumns:"50px 1fr 1fr 1fr 1fr"}}>
+                  <span className="font-display text-xs text-white/30">#—</span>
+                  <div className="flex items-center gap-2">
+                    <div className="w-7 h-7 rounded-full bg-gvc-gold/20 border border-gvc-gold/30 flex items-center justify-center text-xs">Y</div>
+                    <span className="font-mono text-[10px] text-gvc-gold">{walletAddress} (YOU)</span>
+                  </div>
+                  <div className={`text-right font-display font-bold text-sm ${totalPnL>=0?"text-gvc-green":"text-gvc-orange"}`}>{totalPnL>=0?"+":""}{totalPnL.toFixed(0)}</div>
+                  <div className="text-right font-mono text-xs text-white/40">{winRate.toFixed(1)}%</div>
+                  <div className="text-right font-mono text-xs text-white/40">${(totalVolume/1e3).toFixed(1)}K</div>
+                </div>
+              )}
+            </div>
+          </motion.div>
+        )}
+
+        {/* ══ BADGES TAB ══ */}
+        {tab==="badges" && (
+          <motion.div initial={{opacity:0,y:12}} animate={{opacity:1,y:0}}>
+            <div className="flex justify-between items-center mb-4">
+              <p className="text-[9px] tracking-[0.2em] text-white/30 uppercase">Badge Collection</p>
+              <span className="text-[10px] text-gvc-gold font-display font-bold">{unlockedBadges.length} / {BADGES.length} Unlocked</span>
+            </div>
+            {/* Progress bar */}
+            <div className="mb-6 bg-gvc-dark border border-white/[0.07] rounded-2xl p-4">
+              <div className="flex justify-between text-[9px] tracking-wider mb-2">
+                <span className="text-white/30">COLLECTION PROGRESS</span>
+                <span className="text-gvc-gold">{Math.round(unlockedBadges.length/BADGES.length*100)}%</span>
+              </div>
+              <div className="h-2 rounded-full overflow-hidden" style={{background:"rgba(255,255,255,0.05)"}}>
+                <motion.div initial={{width:0}} animate={{width:`${unlockedBadges.length/BADGES.length*100}%`}} transition={{duration:1,ease:"easeOut"}}
+                  className="h-full rounded-full" style={{background:"linear-gradient(90deg,#FFE048,#FF5F1F)"}}/>
+              </div>
+            </div>
+            <div className="grid grid-cols-4 gap-3">
+              {BADGES.map(b=>(
+                <BadgeCard key={b.id} badge={b} unlocked={unlockedBadges.includes(b.id)}/>
+              ))}
+            </div>
+          </motion.div>
+        )}
+
+        {/* ══ STATS TAB ══ */}
+        {tab==="stats" && (
+          <motion.div initial={{opacity:0,y:12}} animate={{opacity:1,y:0}}>
+            <p className="text-[9px] tracking-[0.2em] text-white/30 uppercase mb-4">Platform & Account Statistics</p>
+            {/* Your stats */}
+            <p className="text-[8px] tracking-wider text-white/20 mb-3 uppercase">Your Performance</p>
+            <div className="grid grid-cols-4 gap-3 mb-6">
+              <StatCard label="Total P&L" value={`${totalPnL>=0?"+":""}$${totalPnL.toFixed(2)}`} sub={`${closedTrades.length} closed trades`} accent/>
+              <StatCard label="Win Rate" value={`${winRate.toFixed(1)}%`} sub={`${closedTrades.filter(t=>t.win).length} wins`}/>
+              <StatCard label="Volume Traded" value={fmt(totalVolume)} sub="all time"/>
+              <StatCard label="Badges Earned" value={`${unlockedBadges.length}/${BADGES.length}`} sub="keep trading to unlock!"/>
+            </div>
+
+            {/* Platform stats */}
+            <p className="text-[8px] tracking-wider text-white/20 mb-3 uppercase">Platform Overview</p>
+            <div className="grid grid-cols-4 gap-3 mb-6">
+              <StatCard label="24H Volume" value="$284.2M" sub="+12.4% vs yesterday"/>
+              <StatCard label="Total Traders" value="18,492" sub="+284 today"/>
+              <StatCard label="Open Interest" value={`$${(oi.long+oi.short).toFixed(1)}M`} sub="across all markets"/>
+              <StatCard label="Avg. Leverage" value="18.4×" sub="platform average"/>
+            </div>
+
+            {/* GVC Collection stats */}
+            {gvcStats && (
+              <>
+                <p className="text-[8px] tracking-wider text-white/20 mb-3 uppercase">GVC Collection (Live)</p>
+                <div className="grid grid-cols-4 gap-3">
+                  <StatCard label="Floor Price" value={`${gvcStats.floorPrice?.toFixed(3)||"—"} ETH`} sub={`~$${gvcStats.floorPriceUsd?.toLocaleString()||"—"}`}/>
+                  <StatCard label="24H Volume" value={`${gvcStats.volume24h?.toFixed(2)||"—"} ETH`} sub={`$${gvcStats.volume24hUsd?.toLocaleString()||"—"}`}/>
+                  <StatCard label="Total Owners" value={(gvcStats.numOwners||0).toLocaleString()} sub="unique holders"/>
+                  <StatCard label="Market Cap" value={`$${(gvcStats.marketCapUsd/1e6||0).toFixed(2)}M`} sub={`${gvcStats.totalSales?.toLocaleString()||"—"} total sales`}/>
+                </div>
+              </>
+            )}
+          </motion.div>
+        )}
+      </main>
+
+      {/* ── BADGE FLASH MODAL ── */}
+      <AnimatePresence>
+        {showBadgeFlash && (
+          <motion.div initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}}
+            className="fixed inset-0 z-50 flex items-center justify-center pointer-events-none">
+            <motion.div initial={{scale:0.4,y:30}} animate={{scale:1,y:0}} exit={{scale:0.8,opacity:0}}
+              className="bg-gvc-dark border border-gvc-gold/40 rounded-3xl p-8 text-center shadow-[0_0_60px_rgba(255,224,72,0.3)] max-w-xs"
+              style={{boxShadow:"0 0 80px rgba(255,224,72,0.25)"}}>
+              <div className="text-5xl mb-3">{showBadgeFlash.icon}</div>
+              <div className="text-[9px] tracking-[0.25em] text-white/30 mb-1 uppercase">Badge Unlocked!</div>
+              <div className="font-display font-black text-xl text-shimmer mb-1">{showBadgeFlash.name}</div>
+              <div className="font-body text-xs text-white/50 mb-3">{showBadgeFlash.desc}</div>
+              <span className="text-[9px] tracking-[0.15em] uppercase px-3 py-1 rounded-full" style={{ background:`${RARITY_COLORS[showBadgeFlash.rarity]}18`, color:RARITY_COLORS[showBadgeFlash.rarity], border:`1px solid ${RARITY_COLORS[showBadgeFlash.rarity]}40` }}>{showBadgeFlash.rarity}</span>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* ── FOOTER ── */}
+      <footer className="relative z-10 border-t border-white/[0.04] mt-8 px-5 py-4 flex justify-between items-center">
+        <div className="flex items-center gap-2">
+          <Image src="/shaka.png" alt="shaka" width={20} height={20} className="hover:animate-wiggle cursor-pointer opacity-60"/>
+          <span className="font-body text-[10px] text-white/20">LIQUIDRA · Powered by Good Vibes Club · Solana Perps</span>
+        </div>
+        <div className="flex items-center gap-4 text-[9px] text-white/20">
+          <span>ETH: ${ethPrice.toLocaleString()}</span>
+          <span>|</span>
+          <span>Block: {Math.floor(Date.now()/1000).toLocaleString()}</span>
+        </div>
+      </footer>
+    </div>
+  );
+}
